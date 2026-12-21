@@ -106,10 +106,13 @@ ansible-playbook nextcloud-upgrade.yml --ask-vault-pass -e nextcloud_target_tag=
 5. **Pull & recreate** only `nextcloud` and `cron` (Postgres, Valkey,
    Traefik, socket-proxy are left running).
 6. **Wait** — polls `php occ status --output=json` up to 60× at 15s
-   intervals until `needsDbUpgrade` reports `false`, then prints the status.
-   (`installed: true` isn't useful here — Nextcloud reports itself
-   "installed" throughout an upgrade, so this waits for the DB migration to
-   finish, not just for the container to come back up.)
+   intervals until the reported version equals the new image's version,
+   `needsDbUpgrade` is `false` and maintenance mode is off, then prints the
+   status. (`installed: true` isn't useful here — Nextcloud reports itself
+   "installed" throughout an upgrade. The version match is needed because the
+   container copies the new files in before it migrates, and until then
+   `occ status` still shows the old version with nothing pending. If this
+   step times out, one of those three is not true — check `occ status`.)
 7. **Repair** — runs `occ maintenance:repair --include-expensive` (mimetype
    migrations, etc.) and `occ db:add-missing-indices`. Nextcloud
    deliberately skips both during `occ upgrade` itself since they can be
