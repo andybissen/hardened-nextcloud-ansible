@@ -113,26 +113,69 @@
           - nextcloud
           - cron
 
+    - name: Read the Nextcloud version baked into the new image
+      # The entrypoint copies /usr/src/nextcloud into /var/www/html and only
+      # then runs `occ upgrade`. The image's own copy is readable the moment
+      # the container exists, so it's the version the wait below has to see.
+      # The full four-part version, not $OC_VersionString: a rebuild can bump
+      # only the last number, and a three-part comparison would call the old
+      # tree "already there".
+      # compose up returns once the container has started, not once it is
+      # stable, so an exec into one that is still starting (or restarting)
+      # fails at the module level. Retry rather than abort here, after the
+      # backup and the recreate. failed_when on rc covers the other case:
+      # docker_container_exec reports a non-zero rc without failing the task,
+      # and an empty read would otherwise make the wait below spin until it
+      # times out.
+      community.docker.docker_container_exec:
+        container: nextcloud_app
+        command: php -r 'require "/usr/src/nextcloud/version.php"; echo implode(".", $OC_Version);'
+      register: image_version
+      changed_when: false
+      failed_when: (image_version.rc | default(1)) != 0 or image_version.stdout | trim == ''
+      until: image_version is succeeded
+      retries: 12
+      delay: 5
+
     - name: Wait for the automatic upgrade routine to finish
-      # installed: true is NOT a signal that any upgrade has completed - it
-      # just means Nextcloud finished initial setup at SOME point in its
-      # history, which was already true before this upgrade even started.
-      # occ status kept reporting it immediately, so this check was
-      # satisfied almost instantly while `occ upgrade` was still actively
-      # running in the background - exactly what was observed via htop.
-      # needsDbUpgrade is the field that actually reflects this: it stays
-      # true for as long as the database migration is still running, and
-      # only flips to false once that's genuinely done. Retry budget is
-      # generous (up to 15 minutes) since a real, non-trivial database can
-      # take a lot longer to migrate than this test instance did.
+      # Two traps, both hit live, and the checks below exist to close them:
+      #
+      # 1. installed: true says nothing about the upgrade - it was already
+      #    true before this upgrade started, so a check on it alone passed
+      #    almost instantly while `occ upgrade` was still running.
+      #    needsDbUpgrade is the field that reflects the migration: true
+      #    while it runs, false once it's done.
+      #
+      # 2. needsDbUpgrade is ALSO false before the migration has begun. The
+      #    entrypoint first copies the new source tree over /var/www/html,
+      #    and until that finishes `occ status` still reports the OLD
+      #    version with needsDbUpgrade: false and maintenance: false -
+      #    indistinguishable from "done". On a 35.0.3 -> 35.0.4 patch this
+      #    passed immediately, and the repair, index and cron steps below
+      #    ran against a half-upgraded install (a "dirty table reads"
+      #    exception and a missing calendar autoload in the log). Requiring
+      #    the reported version to equal the image's version rules that
+      #    window out; a still-running or failed upgrade just times out.
+      #
+      # The regex guard comes first because a from_json failure is a
+      # templating error that kills the task, not a false condition, and
+      # mid-copy occ can print a PHP warning ahead of the JSON. A guard that
+      # fails just retries.
+      #
+      # Retry budget is generous (up to 15 minutes) since a real,
+      # non-trivial database can take a lot longer to migrate than a small
+      # test instance.
       community.docker.docker_container_exec:
         container: nextcloud_app
         command: php occ status --output=json
       register: occ_status
-      until: |
-        occ_status.rc == 0 and
-        (occ_status.stdout | from_json).installed and
-        not (occ_status.stdout | from_json).needsDbUpgrade
+      until:
+        - occ_status.rc | default(1) == 0
+        - occ_status.stdout is regex('^\\s*\\{')
+        - (occ_status.stdout | from_json).installed
+        - (occ_status.stdout | from_json).version == image_version.stdout | trim
+        - not (occ_status.stdout | from_json).needsDbUpgrade
+        - not (occ_status.stdout | from_json).maintenance
       retries: 60
       delay: 15
 
